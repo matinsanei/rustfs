@@ -705,6 +705,7 @@ pub struct DistributedLock {
     namespace: Arc<str>,
     /// Quorum size for exclusive/write operations
     quorum: usize,
+    order_object_writes: bool,
 }
 
 type LockAcquireTaskResult = (usize, Result<LockResponse>);
@@ -762,7 +763,12 @@ impl DistributedLock {
             clients,
             namespace,
             quorum: q,
+            order_object_writes: false,
         }
+    }
+
+    pub(crate) fn order_object_writes(&mut self) {
+        self.order_object_writes = true;
     }
 
     /// Get namespace identifier
@@ -1888,8 +1894,9 @@ impl DistributedLock {
             // A peer may grant promptly but deliver its response after its local
             // contention budget. Keep this round's owners until a response proves
             // quorum impossible or the caller's remaining budget expires.
+            let ordered_writer = retrying_writer || (self.order_object_writes && request.lock_type == LockType::Exclusive);
             let result = self
-                .acquire_lock_quorum_round(&attempt_request, remaining, retrying_writer)
+                .acquire_lock_quorum_round(&attempt_request, remaining, ordered_writer)
                 .await?;
             if !result.response.success {
                 tracing::trace!(
@@ -1980,7 +1987,7 @@ impl DistributedLock {
         &self,
         request: &LockRequest,
         quorum_timeout: Duration,
-        ordered_retry: bool,
+        ordered_writer: bool,
     ) -> Result<LockAcquireQuorumResult> {
         let voter_count =
             u32::try_from(self.clients.len().max(1)).map_err(|_| LockError::internal("lock voter count exceeds u32"))?;
@@ -1998,13 +2005,13 @@ impl DistributedLock {
         let initial_fanout = required_quorum
             .saturating_add(LOCK_ACQUIRE_SPARE_HEDGES)
             .min(self.clients.len());
-        // Retrying writers queue at the same first voter before taking partial grants on other voters.
+        // Hot object writers queue at the same first voter before taking partial grants on other voters.
         // The remaining voters are contacted on its response or the first hedge, whichever comes first.
         self.spawn_lock_requests_until(
             &mut round.pending,
             request,
             &mut next_client_index,
-            if ordered_retry { 1 } else { initial_fanout },
+            if ordered_writer { 1 } else { initial_fanout },
         );
         let mut last_failure = None;
         let mut last_failure_kind = None;
@@ -2017,7 +2024,7 @@ impl DistributedLock {
         // Spread additional hedges across the existing attempt budget; fast
         // quorums still use only the initial quorum-plus-spare requests.
         let hedge_interval = request.acquire_timeout / voter_count;
-        let first_hedge = if ordered_retry {
+        let first_hedge = if ordered_writer {
             request.acquire_timeout.min(quorum_timeout / 2)
         } else {
             hedge_interval
@@ -2067,7 +2074,7 @@ impl DistributedLock {
                 }
                 _ = &mut hedge_timer, if next_client_index < self.clients.len() => {
                     if start.elapsed() < quorum_timeout {
-                        let target_in_flight = if ordered_retry && next_client_index == 1 {
+                        let target_in_flight = if ordered_writer && next_client_index == 1 {
                             initial_fanout
                         } else {
                             round.pending.len().saturating_add(1)
@@ -2742,6 +2749,45 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(counters.iter().filter(|counter| counter.load(Ordering::SeqCst) > 0).count() >= 3);
         drop(guard);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_writer_leaves_other_voters_free_while_waiting_for_the_first_vote() {
+        let peers: Vec<_> = (0..4)
+            .map(|index| {
+                let delay = if index == 0 {
+                    Duration::from_millis(30)
+                } else {
+                    Duration::ZERO
+                };
+                Arc::new(SequencedClient::new(
+                    vec![AcquirePlan::Success { delay }],
+                    Arc::new(Mutex::new(Vec::new())),
+                ))
+            })
+            .collect();
+        let mut lock = DistributedLock::new(
+            "hot-write".to_owned(),
+            peers.iter().map(|peer| peer.clone() as Arc<dyn LockClient>).collect(),
+            3,
+        );
+        lock.order_object_writes();
+        let writer = tokio::spawn(async move {
+            let request = LockRequest::new(ObjectKey::new("bucket", "hot"), LockType::Exclusive, "writer")
+                .with_acquire_timeout(Duration::from_secs(5));
+            lock.acquire_guard(&request).await
+        });
+        while peers[0].requested_acquires.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_millis(10)).await;
+        assert!(
+            peers[1..]
+                .iter()
+                .all(|peer| peer.requested_acquires.load(Ordering::SeqCst) == 0)
+        );
+        let guard = writer.await.expect("writer task").expect("acquire").expect("write quorum");
+        assert_eq!(guard.entries.len(), 3);
     }
 
     #[tokio::test(start_paused = true)]
