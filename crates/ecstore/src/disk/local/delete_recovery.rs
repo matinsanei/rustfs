@@ -4633,6 +4633,12 @@ mod tests {
             vec!["a//b", "a/b"],
             vec!["a/./b", "a/b"],
             vec!["a/../b", "b"],
+            #[cfg(target_os = "macos")]
+            vec!["object", "OBJECT"],
+            #[cfg(target_os = "macos")]
+            vec!["prefix", "Prefix/child"],
+            #[cfg(target_os = "macos")]
+            vec!["café", "cafe\u{301}"],
         ] {
             let groups: Vec<_> = names
                 .into_iter()
@@ -4654,7 +4660,7 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        let expected = if cfg!(target_os = "linux") {
+        let expected = if cfg!(any(target_os = "linux", target_os = "macos")) {
             super::super::DELETE_VERSION_PREPARE_CONCURRENCY
         } else {
             1
@@ -4679,7 +4685,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn delete_recovery_batch_prepares_independent_keys_while_one_metadata_lease_is_held() {
         let (temp, disk, info, _) = fixture().await;
@@ -4696,7 +4702,8 @@ mod tests {
         fs::write(corrupt_root.join(STORAGE_FORMAT_FILE), b"invalid xl.meta")
             .await
             .expect("corrupt source");
-        let held = os::acquire_metadata_mutation_lease(&temp.path().join("recovery/object"), None).await;
+        let object_path = disk.get_object_path("recovery", "object").expect("object mutation path");
+        let held = os::acquire_metadata_mutation_lease(&object_path, None).await;
         let groups = ["object", "corrupt", "healthy"]
             .into_iter()
             .map(|name| super::super::FileInfoVersions {
