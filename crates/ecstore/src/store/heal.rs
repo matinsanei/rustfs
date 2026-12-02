@@ -633,14 +633,8 @@ impl ECStore {
             return Ok(false);
         }
         let set = pool.get_disks_for_heal_object(object, &opts)?;
-        let absent = self
-            .run_external_decommission_capacity_heal(pool_index, bucket, object, opts, |opts| async move {
-                if opts.no_lock {
-                    return Ok(false);
-                }
-                set.probe_mrf_unversioned_absence(bucket, object).await
-            })
-            .await?;
+        let capacity_store = (!self.single_pool()).then_some(self);
+        let absent = set.probe_mrf_unversioned_absence(bucket, object, capacity_store).await?;
         self.validate_bucket_incarnation_fence(&bucket_guard, bucket)?;
         Ok(absent)
     }
@@ -3314,6 +3308,43 @@ mod tests {
                 "missing required configuration must not be recreated with defaults"
             );
         }
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn mrf_unversioned_absence_reuses_multipool_namespace_admission() {
+        let (_temp_dir, store, shutdown) = multi_pool_heal_store().await;
+        let bucket = format!("mrf-absence-{}", Uuid::new_v4().simple());
+        let object = "target.bin";
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket in both pools");
+        let target = store.pools[1].get_disks(0);
+        let absent = tokio::time::timeout(
+            Duration::from_secs(10),
+            target.probe_mrf_unversioned_absence(&bucket, object, Some(&store)),
+        )
+        .await
+        .expect("the target namespace must not be acquired twice")
+        .expect("read the empty target set");
+        assert!(absent);
+        target
+            .put_object(
+                &bucket,
+                object,
+                &mut PutObjReader::from_vec(b"live object".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("write a live object in the target set");
+        assert!(
+            !target
+                .probe_mrf_unversioned_absence(&bucket, object, Some(&store))
+                .await
+                .expect("probe the live target")
+        );
         shutdown.cancel();
     }
 
